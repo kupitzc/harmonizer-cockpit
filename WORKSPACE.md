@@ -1,0 +1,95 @@
+# Use Human AI Cockpit locally
+
+Run commands from the distribution folder with Python 3.11 or newer. The local tools use only the standard library. For a single source, start with the [first handoff](FIRST_RUN.md) before setting up a workspace. For optional personal notes see [personal setup](ONBOARDING.md). Git enables local history checks. Without a usable checkout or checkpoint, inspect changes directly before trusting a handoff. The commands below use a POSIX shell.
+
+## Test a handoff first
+
+```sh
+python -B tools/demo.py
+```
+
+This makes a temporary project and discards it on exit. A writer and reviewer encounter two references to the same source. The writer leaves an unresolved question for the owner. The reviewer completes a separate check without clearing that question. The demo also checks private flag placement, a stale session and a failing command. No accounts or network are needed.
+
+## Select the workspace
+
+Set HZM_ROOT or pass --root explicitly before the subcommand. Choose an owner controlled directory outside public repositories and cloud sync. Keep every notebook outside this workspace. Keep only projects the collaborating seats may see in its trusted `projects.json`. Each path points to an existing directory relative to this root or an absolute path. Here is a sample with a private manual and its public site.
+
+```json
+{
+  "projects": [
+    {"id": "manual", "path": "manual", "visibility": "private"},
+    {"id": "web", "path": "web", "visibility": "public"},
+    {"id": "vault", "path": "manual/vault", "visibility": "local-only"}
+  ]
+}
+```
+
+```sh
+export HZM_ROOT="/path/to/private-workspace"
+python -B tools/where.py projects
+python -B tools/where.py find brief --project manual --limit 5
+python -B tools/seat_flag.py pickup --repo manual --seat writer --brief
+python -B tools/seat_flag.py pickup --repo manual --seat writer
+```
+
+The first command after setup lists projects without a scan. Lookup caches file names across all registered private, commercial and public projects in `.cache/dir_index.json`, even when filtering results to one project. Add `--refresh` to rebuild. Local only and unclassified directories are excluded from discovery. Keep the registry, cache, private flags, recipes and command output private. The visibility label controls storage and discovery. Use operating system permissions to separate people who should have different access.
+
+## Own a piece of work (prompt start and stop)
+
+Run this checkpoint pair on **every prompt** that inspects or edits a project (including solo/fast turns):
+
+Give each worker a distinct ID. At prompt start, run `pickup --brief` (or full `pickup` on catchup), check the actual files, the owner’s instructions and the revision, then start your own run and save the returned `flag.run_id`. Stop on any error. A reservation conflict returns exit code 4. Leave the file alone in that case.
+
+```sh
+python -B tools/seat_flag.py start --repo manual --seat writer --task "Verify the date in the brief" --json
+python -B tools/matrix_freeze.py freeze --seat writer --scope FILE:manual/brief.md --ttl 60
+python -B tools/matrix_freeze.py status
+```
+
+Perform the authorized work, release only your complete reservation, then replace RUN_ID with the saved value before your final reply. Record what you observed. Choose one ending (or use `seat_flag.py plant` after a read-only catchup prompt with no active run).
+
+```sh
+python -B tools/matrix_freeze.py thaw --seat writer --scope FILE:manual/brief.md
+python -B tools/seat_flag.py stop --repo manual --seat writer --run-id RUN_ID --knows "Date checked" --checks "Compared the brief with the approved calendar"
+```
+
+If blocked, release any reservation you acquired and use this ending instead.
+
+```sh
+python -B tools/seat_flag.py stop --repo manual --seat writer --run-id RUN_ID --knows "Date unresolved" --blocked --open "Owner to confirm the release date"
+```
+
+Brief pickup shows active and blocked peers. Full pickup includes completed flags and the project delta. In private or commercial repositories, flags live under `.hzm/seats/`. Public and unclassified targets use `audit_lane/seat_flags/` in the private workspace. Never put secrets or sensitive personal data in these records. Keep unrelated private projects outside the workspace. Nothing here grants publication authority or performs a push.
+
+## Optional coordinates and command checks
+
+For repeated references to one source, add `"matrix_coords": "index.md"` to the manual entry. Use a seven column Markdown table in `manual/index.md` as in the demo.
+
+| Coordinate | Topic | Status | Humans | Models | Page | Source |
+|---|---|---|---|---|---|---|
+| R1·T1 | Launch | Draft | 0 | 0 | day.html | manual/brief.md |
+| R2·T1 | Recap | Draft | 0 | 0 | recap.html | manual/brief.md |
+
+Use `--scope R1.T1` in place of the file scope for both freeze and thaw. During that lease a second seat checking `R2.T1` gets a conflict. Use the same map, path conventions, workspace and local lease directory for all seats. A shared register can also be selected with `HZM_MATRIX_COORDS`. Reservations coordinate cooperative local writers only. GitHub snapshots cannot show a live lock.
+
+Read each command, directory and success or failure branch of any recipe before authorizing it. The runner executes commands with your local privileges. A valid recipe can still access data or the network. Its output can include process arguments and error text. Keep receipts private and treat any turn estimate as a heuristic.
+
+```sh
+python -B tools/guarded_run.py validate trusted.json
+python -B tools/guarded_run.py run trusted.json --json
+```
+
+Substitute a trusted recipe file. The demo contains a working example. A successful receipt covers only its listed checks. The owner decides what to release.
+
+
+## Optional open checks
+
+The free Harmonizer Protocol distribution supplies the separate `hzm` command. From a trusted installation, a human can run `hzm check identity.json --seat writer --seat reviewer --skip-disk --json` on a local HZM identity declaration. Zero means the requested static checks passed. A failed or incomplete check calls for inspecting the stated gap. Follow the upstream instructions for disk checks. A registered seat has no automatic access to a person's records.
+
+The simple project list, personal notebook, mission contract and Knowledge Mapper draft have their own formats. Do not relabel them as HZM documents. Use the upstream schemas for identity and profile validation. The flag and coordinate adapters implement local coordination conventions. They are separate from open checker results.
+
+## Publishing a reusable workspace
+
+Publish the tools, contracts and synthetic examples from a clean export. Give each adopter an empty personal workspace. Keep each operator's voice samples, inferred preferences, private source corpus, current project guides, messages and run history in the access domain chosen by that operator. A published paper can be cited through its public edition.
+
+Review every branch and tag in the repository selected for release, including deleted files in its history. The source checkout includes `tools/check_public_history.py`; run it against a complete mirror of the proposed public repository. It checks known runtime directory names. Review ordinary files, commit messages, archives and release assets separately for copied material. A successful package build checks the package inventory only.
