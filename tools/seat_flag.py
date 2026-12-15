@@ -39,6 +39,118 @@ FORBIDDEN_PATTERNS = [
 ]
 
 
+# Operating modes and roles use the protocol's names (SPEC.md three modes,
+# zone-mission-lock owner_role, cross_invoke roles). Aliases accept the team's words.
+MODES = {"fast_solo": "GSD", "audit_prep": "Do It Right", "campaign_multi_agent": "Beast Mode"}
+MODE_ALIASES = {
+    "gsd": "fast_solo", "get-shit-done": "fast_solo", "fast": "fast_solo", "solo": "fast_solo",
+    "right": "audit_prep", "do-it-right": "audit_prep", "audit-prep": "audit_prep",
+    "beast": "campaign_multi_agent", "beast-mode": "campaign_multi_agent", "campaign": "campaign_multi_agent",
+}
+ROLES = ("builder", "auditor", "third_man", "orchestrator", "worker", "watchman", "advisor", "human_lead")
+ROLE_ALIASES = {
+    "third-man": "third_man", "background_watchman": "watchman", "background-watchman": "watchman",
+    "lead": "orchestrator", "coordinator": "orchestrator", "human-lead": "human_lead",
+}
+# Roles whose touched coordinates count as authorship for the auditor check.
+AUTHOR_ROLES = frozenset({"builder", "worker", "third_man", "orchestrator"})
+# Fallback model families by seat name, matching cross_invoke's prefix routing.
+FAMILY_PREFIXES = (
+    ("claude", "anthropic"), ("neon", "google"), ("gemini", "google"), ("mira", "openai"),
+    ("pinky", "openai"), ("codex", "openai"), ("pip", "local_oss"), ("local", "local_oss"),
+    ("colin", "human"),
+)
+RUN_REF_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,128}$")
+
+
+def _mode(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return None
+    key = value.strip().lower().replace(" ", "-")
+    key = MODE_ALIASES.get(key, key.replace("-", "_"))
+    if key not in MODES:
+        raise ValueError(f"Unknown mode {value!r}. Use gsd, do-it-right or beast ({', '.join(MODES)}).")
+    return key
+
+
+def _role(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return None
+    key = value.strip().lower().replace(" ", "-")
+    key = ROLE_ALIASES.get(key, key.replace("-", "_"))
+    if key not in ROLES:
+        raise ValueError(f"Unknown role {value!r}. Use one of: {', '.join(ROLES)}.")
+    return key
+
+
+def base_seat(seat: str) -> str:
+    """A parallel thread of one seat runs as seat-2, seat-3, ...; they are the same seat."""
+    return re.sub(r"-\d{1,2}$", "", seat)
+
+
+def seat_family(root: Path | None, seat: str) -> str:
+    """Model family from the workspace adapter registry, else from the seat's name."""
+    base = base_seat(seat)
+    if root is not None:
+        try:
+            import hzm_paths
+
+            reg = hzm_paths.adapters_registry_path(root)
+            if reg.is_file():
+                data = json.loads(reg.read_text(encoding="utf-8"))
+                adapters = data.get("adapters") if isinstance(data, dict) else None
+                if isinstance(adapters, dict):
+                    for name in (seat, base):
+                        entry = adapters.get(name)
+                        fam = entry.get("model_family") if isinstance(entry, dict) else None
+                        if isinstance(fam, str) and fam.strip() and fam.strip().lower() != "unknown":
+                            return fam.strip().lower()
+        except (ImportError, OSError, ValueError, TypeError, AttributeError):
+            pass
+    for prefix, fam in FAMILY_PREFIXES:
+        if base.startswith(prefix):
+            return fam
+    return "unknown"
+
+
+def independence_issue(root: Path | None, a: str, b: str) -> str | None:
+    """Why seat b cannot independently check seat a's work, or None if it can."""
+    if base_seat(a) == base_seat(b):
+        return f"{b} and {a} are the same seat"
+    fa, fb = seat_family(root, a), seat_family(root, b)
+    if fa == fb and fa != "unknown":
+        return f"{b} and {a} share model family {fa}"
+    return None
+
+
+def role_tag(flag: dict) -> str:
+    """'Beast Mode/orchestrator' style label, empty when neither is recorded."""
+    mode = flag.get("mode")
+    parts = [MODES.get(mode, mode) if mode else None, flag.get("role")]
+    return "/".join(p for p in parts if p)
+
+
+def role_warnings(root: Path | None, flags: dict[str, dict], only: str | None = None) -> list[str]:
+    """Active auditors checking coordinates their own seat or model family authored."""
+    out = []
+    for aud, a in flags.items():
+        if only and aud != only:
+            continue
+        if a.get("role") != "auditor" or a.get("phase") not in ("active", None):
+            continue
+        mine = a.get("touched_coords") or []
+        for author, b in flags.items():
+            if author == aud or b.get("role") not in AUTHOR_ROLES:
+                continue
+            shared = [c for c in (b.get("touched_coords") or []) if _coord_overlaps(c, mine)]
+            issue = independence_issue(root, author, aud) if shared else None
+            if issue:
+                out.append(
+                    f"auditor {aud} checks {', '.join(shared)} authored by {author} ({b['role']}): {issue}"
+                )
+    return out
+
+
 def utc_now_str() -> str:
     return datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -244,6 +356,9 @@ def _read_flag(path: Path, repo_id: str) -> dict:
             "run_id",
             "task",
             "delta_sha256",
+            "mode",
+            "role",
+            "parent_run",
         )
     ):
         raise ValueError(f"Invalid field in {path.name}")
@@ -251,6 +366,18 @@ def _read_flag(path: Path, repo_id: str) -> dict:
         items = data.get(key, [])
         if not isinstance(items, list) or any(not isinstance(i, str) for i in items):
             raise ValueError(f"Invalid {key} in {path.name}")
+    nxt = data.get("next")
+    if nxt is not None and (
+        not isinstance(nxt, dict)
+        or set(nxt) - {"step", "depth", "breadth"}
+        or not isinstance(nxt.get("step"), str)
+        or not nxt["step"].strip()
+        or any(
+            not isinstance(nxt.get(k, []), list) or any(not isinstance(i, str) for i in nxt.get(k, []))
+            for k in ("depth", "breadth")
+        )
+    ):
+        raise ValueError(f"Invalid next in {path.name}")
     if data.get("phase") == "active" and not (data.get("run_id") and data.get("started_utc")):
         raise ValueError(f"Incomplete active run in {path.name}")
     if data.get("phase") not in (None, "active", "stopped", "blocked"):
@@ -305,7 +432,7 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
     target = state_dir / "seats" / f"{seat}.json"
     previous = _read_flag(target, repo_id) if target.exists() else {}
     active = previous.get("phase") == "active"
-    base_seat, base_previous = seat, previous
+    first_seat, base_previous = seat, previous
     if args.cmd == "stop":
         if not active or previous.get("run_id") != args.run_id:
             # A parallel thread of the same seat runs under a versioned name; find it by run ID.
@@ -375,17 +502,43 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
         ):
             if getattr(args, attr) is None:
                 record[field] = previous.get(field, [])
+    # Mode, role and parent run: a stop keeps the run's own; start and plant take the
+    # options, else the environment a caller (cross_invoke, swarm_ctl) passes down.
+    for field, value, env, norm in (
+        ("mode", getattr(args, "mode", None), "HZM_MODE", _mode),
+        ("role", getattr(args, "role", None), "HZM_ROLE", _role),
+        ("parent_run", getattr(args, "parent_run", None), "HZM_PARENT_RUN_ID", None),
+    ):
+        if value is None and args.cmd == "stop":
+            value = previous.get(field)
+        elif value is None:
+            value = os.environ.get(env) or None
+        if value is not None and norm is not None:
+            value = norm(value)
+        if field == "parent_run" and value is not None and not RUN_REF_RE.fullmatch(value):
+            raise ValueError(f"Invalid parent run reference {value!r}")
+        if value is not None:
+            record[field] = value
+    nxt = _next_node(args, previous)
+    if nxt:
+        record["next"] = nxt
     _check_safe_text(
-        [str(v) for v in record.values() if not isinstance(v, list)]
+        [str(v) for v in record.values() if not isinstance(v, (list, dict))]
         + [i for v in record.values() if isinstance(v, list) for i in v]
+        + ([nxt["step"], *nxt.get("depth", []), *nxt.get("breadth", [])] if nxt else [])
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     _store(target, record, previous)
     payload = {"status": "PASS", "action": "planted", "path": str(target), "flag": record}
-    if seat != base_seat:
-        payload["versioned_from"] = base_seat
+    if record.get("role") == "auditor" and record.get("phase", "active") == "active":
+        peers = {k: v for k, v in load_seat_flags(state_dir, repo_id).items() if k != seat}
+        warnings = role_warnings(root, {**peers, seat: record}, only=seat)
+        if warnings:
+            payload["warnings"] = warnings
+    if seat != first_seat:
+        payload["versioned_from"] = first_seat
         payload["note"] = (
-            f"{base_seat} has another active run; this run is recorded as {seat}. "
+            f"{first_seat} has another active run; this run is recorded as {seat}. "
             "Stop it with its run ID (either seat name works)."
         )
     return _emit(payload, args.json, 0)
@@ -423,6 +576,81 @@ def _find_run(state_dir: Path, repo_id: str, seat: str, run_id: str) -> tuple[st
         if flag.get("phase") == "active" and flag.get("run_id") == run_id:
             return name, path, flag
     raise ValueError("No matching active run. Check pickup before closing a seat.")
+
+
+def _next_node(args: argparse.Namespace, previous: dict) -> dict | None:
+    """Forward node: one step, its ordered depth and the breadth it touches.
+
+    `--next` sets the step. `--next ""` clears the node. Omitting all three
+    options carries the previous node forward, as with open threads.
+    """
+    step = getattr(args, "next", None)
+    depth = getattr(args, "next_depth", None)
+    breadth = getattr(args, "next_breadth", None)
+    if step is None and depth is None and breadth is None:
+        old = previous.get("next")
+        return dict(old) if isinstance(old, dict) else None
+    if step is not None and not step.strip():
+        if depth or breadth:
+            raise ValueError("Give --next a step before adding depth or breadth")
+        return None
+    old = previous.get("next") if isinstance(previous.get("next"), dict) else {}
+    step = (step or old.get("step") or "").strip()
+    if not step:
+        raise ValueError("Give --next a step before adding depth or breadth")
+    node = {"step": step}
+    depth = [d.strip() for d in (depth if depth is not None else old.get("depth", [])) if d.strip()]
+    breadth = [b.strip() for b in (breadth if breadth is not None else old.get("breadth", [])) if b.strip()]
+    if depth:
+        node["depth"] = depth
+    if breadth:
+        node["breadth"] = breadth
+    return node
+
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_./·:-]+")
+_STOP = frozenset(
+    ["this", "that", "with", "from", "into", "then", "than", "they", "them", "have", "been", "were", "will", "what", "when", "which", "while", "your", "their", "there", "here", "about", "after", "before", "check", "review", "update", "open", "next", "step", "work"]
+)
+
+
+def _tokens(text: str) -> set[str]:
+    out = set()
+    for raw in _TOKEN_RE.findall(text.lower()):
+        tok = raw.strip(".:-/")
+        # Matrix coordinates (r39, r34·t3) are short but specific.
+        if (len(tok) >= 4 and tok not in _STOP) or re.fullmatch(r"r\d+(?:[·.]t\d+)?", tok):
+            out.add(tok)
+            # Paths also match by file name: tools/seat_flag.py ~ seat_flag.py.
+            if "/" in tok:
+                out.add(tok.rsplit("/", 1)[-1])
+    return out
+
+
+def _next_relevance(flag: dict, task: str, coords: list[str]) -> list[str]:
+    """Return the terms tying a peer's forward node to the current task (empty if unrelated)."""
+    nxt = flag.get("next")
+    if not isinstance(nxt, dict):
+        return []
+    hits: list[str] = []
+    scopes = list(nxt.get("breadth", [])) + list(flag.get("touched_coords") or [])
+    if coords:
+        hits += [sc for sc in scopes if re.match(r"^(R\d|NEW:|SINGLETON:)", sc, re.IGNORECASE)
+                 and _coord_overlaps(sc, coords) and not sc.upper().startswith("SINGLETON:")]
+    if task:
+        mine = _tokens(task)
+        theirs = _tokens(" ".join([nxt.get("step", ""), *nxt.get("breadth", [])]))
+        hits += sorted(mine & theirs)
+    return list(dict.fromkeys(hits))
+
+
+def _layer_next(flag: dict, level: str) -> dict | None:
+    nxt = flag.get("next")
+    if not isinstance(nxt, dict):
+        return None
+    if level == "step":
+        return {"step": nxt["step"], "more": bool(nxt.get("depth") or nxt.get("breadth"))}
+    return dict(nxt)
 
 
 def _delta_sha256(delta_path: Path) -> str | None:
@@ -616,6 +844,8 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
         freezes = all_freezes
     omitted_freezes = len(all_freezes) - len(freezes)
 
+    task = (getattr(args, "task", None) or "").strip()
+    relevance = {k: _next_relevance(v, task, filter_coords) for k, v in flags.items()}
     others = flags
     if filter_coords:
         others = {
@@ -623,17 +853,36 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
             for k, v in others.items()
             if any(_coord_overlaps(sc, filter_coords) for sc in (v.get("touched_coords") or []))
             or (not args.brief and v.get("phase") in {"active", "blocked"})
+            or relevance.get(k)
         }
     if args.brief:
         others = {
             k: {
                 key: v.get(key)
-                for key in ("phase", "last_action", "updated_utc", "open_threads", "touched_coords")
+                for key in (
+                    "phase", "last_action", "updated_utc", "open_threads", "touched_coords",
+                    "mode", "role", "parent_run", "run_id",
+                )
+                if v.get(key) is not None or key in ("phase", "last_action", "updated_utc")
             }
+            | {"next": v.get("next")}
             for k, v in others.items()
             if v.get("phase") in {"active", "blocked"}
             or (filter_coords and any(_coord_overlaps(sc, filter_coords) for sc in (v.get("touched_coords") or [])))
+            or relevance.get(k)
         }
+    # Hierarchical expansion of each peer's forward node: brief pickup shows the
+    # step alone unless the node matches this task; full pickup without a task
+    # shows every node. A matched node carries the terms that tied it to the task.
+    for k in list(others):
+        v = others[k] = dict(others[k])
+        if not v.get("next"):
+            v.pop("next", None)
+            continue
+        expand = bool(relevance.get(k)) or (not args.brief and not task)
+        v["next"] = _layer_next(v, "full" if expand else "step")
+        if relevance.get(k):
+            v["next_matches"] = relevance[k]
 
     # Relational delta sizing:
     # - Returning seat whose flag already matches delta_sha256 skips re-inlining the full delta
@@ -650,6 +899,10 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
         else None
     )
 
+    every_flag = {**flags, **({seat: mine} if mine else {})}
+    warnings = role_warnings(root, every_flag)
+    my_run = (mine or {}).get("run_id")
+    under_you = sorted(k for k, v in flags.items() if my_run and v.get("parent_run") == my_run)
     camp_raw = _campaign_summary(root, repo_id, repo, vis, state, placement, seat, args.brief)
     camp, omitted_campaign = _filter_campaign(camp_raw, filter_coords)
     inbox_summary = _inbox_summary(root, repo_id, repo, vis, seat, args.brief)
@@ -678,9 +931,12 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
         "commit_limit": commit_limit,
         "other_seat_flags": others,
         "omitted_seats": len(flags) - len(others),
+        "role_warnings": warnings,
+        "runs_under_you": under_you,
         "active_matrix_freezes": freezes,
         "omitted_freezes": omitted_freezes,
         "filter_coords": filter_coords,
+        "task": task or None,
         "campaign": camp,
         "omitted_campaign": omitted_campaign,
         "inbox": inbox_summary,
@@ -721,6 +977,8 @@ def cmd_status(args: argparse.Namespace, root: Path) -> int:
                 "history": relation,
                 "behind": relation in {"behind", "truncated"},
                 "knows_up_to": flag.get("knows_up_to", ""),
+                "mode": flag.get("mode"),
+                "role": flag.get("role"),
             }
         summary.append(
             {
@@ -735,6 +993,48 @@ def cmd_status(args: argparse.Namespace, root: Path) -> int:
     return _emit({"status": "PASS", "action": "status", "repos": summary}, args.json, 0)
 
 
+def _run_tree(others: dict[str, dict]) -> list[tuple[int, str, dict]]:
+    """Peers in display order, each run directly after the run that started it."""
+    by_run = {v.get("run_id"): k for k, v in others.items() if v.get("run_id")}
+    children: dict[str, list[str]] = {}
+    roots = []
+    for k, v in others.items():
+        parent = by_run.get(v.get("parent_run"))
+        if parent and parent != k:
+            children.setdefault(parent, []).append(k)
+        else:
+            roots.append(k)
+    out: list[tuple[int, str, dict]] = []
+    seen: set[str] = set()
+
+    def walk(k: str, depth: int) -> None:
+        if k in seen:
+            return
+        seen.add(k)
+        out.append((depth, k, others[k]))
+        for c in children.get(k, []):
+            walk(c, depth + 1)
+
+    for k in roots:
+        walk(k, 0)
+    for k in others:  # cycles or anything unreached
+        walk(k, 0)
+    return out
+
+
+def _print_next(nxt: dict | None, label: str, matches: list[str] | None = None) -> None:
+    if not isinstance(nxt, dict) or not nxt.get("step"):
+        return
+    tag = f"  [matches task: {', '.join(matches)}]" if matches else ""
+    more = "  (+ depth/breadth: add --task to expand)" if nxt.get("more") else ""
+    print(f"{label}: {nxt['step']}{tag}{more}")
+    pad = " " * (len(label) - len(label.lstrip()) + 2)
+    if nxt.get("depth"):
+        print(f"{pad}depth: " + " -> ".join(nxt["depth"]))
+    if nxt.get("breadth"):
+        print(f"{pad}breadth: " + ", ".join(nxt["breadth"]))
+
+
 def _emit(payload: dict, as_json: bool, code: int) -> int:
     if as_json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -745,10 +1045,13 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
     action = payload.get("action")
     if action == "planted":
         f = payload["flag"]
+        tag = f" · {role_tag(f)}" if role_tag(f) else ""
         print(
             f"[PLANTED] {f['seat']} @ {f['repo_id']} ({f.get('repo_head') or 'no-git'}) "
-            f"-> {payload['path']} " + (f"{f['phase']} {f['run_id']}" if "run_id" in f else "")
+            f"-> {payload['path']} " + (f"{f['phase']} {f['run_id']}{tag}" if "run_id" in f else tag.lstrip(" ·"))
         )
+        for w in payload.get("warnings") or []:
+            print(f"[ROLE CHECK] {w}")
         return code
     if action == "pickup":
         print(
@@ -764,11 +1067,13 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
         mine = payload.get("your_last_flag")
         if mine:
             if mine.get("run_id"):
+                tag = f" · {role_tag(mine)}" if role_tag(mine) else ""
                 print(
-                    f"Run {mine['run_id']} [{mine.get('phase')}]: {mine.get('task') or mine.get('last_action')}"
+                    f"Run {mine['run_id']} [{mine.get('phase')}{tag}]: {mine.get('task') or mine.get('last_action')}"
                 )
             if mine.get("open_threads"):
                 print("Open: " + ", ".join(mine["open_threads"]))
+            _print_next(mine.get("next"), "Next")
             print(
                 f"Your last flag ({mine.get('updated_utc')} @ {mine.get('repo_head')}): {mine.get('knows_up_to')}"
             )
@@ -785,14 +1090,24 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
         others = payload.get("other_seat_flags") or {}
         if others:
             print("Other seats:")
-            for s, f in others.items():
+            for depth, s, f in _run_tree(others):
+                pad = "  " + "    " * depth + ("↳ " if depth else "- ")
+                more = "    " * depth
+                tag = f" · {role_tag(f)}" if role_tag(f) else ""
+                parent = f.get("parent_run")
+                via = f" (called by run {parent})" if parent and depth == 0 else ""
                 print(
-                    f"  - {s} [{f.get('phase', 'checkpoint')}] ({f.get('updated_utc')} @ {f.get('repo_head')}): {f.get('last_action') or f.get('knows_up_to')}"
+                    f"{pad}{s} [{f.get('phase', 'checkpoint')}{tag}] ({f.get('updated_utc')} @ {f.get('repo_head')}){via}: {f.get('last_action') or f.get('knows_up_to')}"
                 )
                 if f.get("open_threads"):
-                    print(f"      open: {'; '.join(f['open_threads'])}")
+                    print(f"{more}      open: {'; '.join(f['open_threads'])}")
+                _print_next(f.get("next"), f"{more}      next", f.get("next_matches"))
                 if f.get("left_untouched"):
-                    print(f"      untouched: {', '.join(f['left_untouched'])}")
+                    print(f"{more}      untouched: {', '.join(f['left_untouched'])}")
+        if payload.get("runs_under_you"):
+            print(f"Runs you started: {', '.join(payload['runs_under_you'])}")
+        for w in payload.get("role_warnings") or []:
+            print(f"[ROLE CHECK] {w}")
         omissions = []
         if payload.get("omitted_seats"):
             omissions.append(f"{payload['omitted_seats']} seat(s)")
@@ -871,7 +1186,8 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                 f"- {r['repo_id']} ({r['visibility']}/{r['placement']}, HEAD={r.get('live_head') or '-'}, {delta_tag})"
             )
             for s, info in r["seats"].items():
-                drift = f" [{info['phase']} / {info['history']}]"
+                tag = role_tag(info)
+                drift = f" [{info['phase']}{' · ' + tag if tag else ''} / {info['history']}]"
                 print(
                     f"    {s:8s} @ {info.get('repo_head') or '-':8s}{drift} | {info.get('knows_up_to')}"
                 )
@@ -917,6 +1233,22 @@ def build_parser() -> argparse.ArgumentParser:
         pp.add_argument("--coords", nargs="*", help="Affected Matrix coordinates")
         pp.add_argument("--open", nargs="*", help="Remaining work. Pass without values to clear.")
         pp.add_argument("--untouched", nargs="*", help="Out-of-scope paths")
+        pp.add_argument("--next", help='Forward node: the one next step. Pass "" to clear.')
+        pp.add_argument("--next-depth", nargs="*", help="Ordered drill-down for that step: open, run, done-when")
+        pp.add_argument("--next-breadth", nargs="*", help="What the step touches: coords, paths, seats, repos")
+        pp.add_argument(
+            "--mode",
+            help="Operating mode: gsd (fast_solo), do-it-right (audit_prep) or beast (campaign_multi_agent). "
+            "Default HZM_MODE; stop keeps the run's",
+        )
+        pp.add_argument(
+            "--role",
+            help=f"Role in this run: {', '.join(ROLES)}. Default HZM_ROLE; stop keeps the run's",
+        )
+        pp.add_argument(
+            "--parent-run",
+            help="Run that started this one (an orchestrator's run ID). Default HZM_PARENT_RUN_ID",
+        )
         pp.add_argument("--head", help="Explicit commit hash")
         pp.add_argument("--branch", help="Explicit branch name")
         pp.add_argument("--as-of", help="Explicit UTC timestamp")
@@ -930,6 +1262,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--coord",
         nargs="+",
         help="Scope pickup to matching Matrix coordinates (always keeps SINGLETON:* freezes)",
+    )
+    pk.add_argument(
+        "--task",
+        help="Current task. Expands peers' forward nodes that share its terms, paths or coordinates",
     )
     pk.add_argument(
         "--commit-limit",

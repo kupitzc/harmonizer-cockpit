@@ -411,6 +411,102 @@ def test_relational_coord_scoping_and_brief_commit_cap(tmp_path):
     assert pk["omitted_freezes"] == 1
 
 
+def test_forward_node_layers_and_carry_forward(tmp_path, monkeypatch):
+    repo = _workspace(tmp_path)
+    common = ["--repo", "sample"]
+    monkeypatch.setenv("HZM_SEAT", "writer")
+    _, started = _run(tmp_path, ["start", *common, "--task", "Draft row"])
+    run = started["flag"]["run_id"]
+    code, stopped = _run(
+        tmp_path,
+        [
+            "stop", *common, "--run-id", run, "--knows", "Drafted R39",
+            "--next", "Independent read of R39 before staging",
+            "--next-depth", "open posts/revealed_or_built.md", "run the check script", "done when a vote is recorded",
+            "--next-breadth", "R39", "NEW:revealed-or-built", "tools/seat_flag.py",
+        ],
+    )
+    assert code == 0
+    node = stopped["flag"]["next"]
+    assert node["step"].startswith("Independent read")
+    assert node["depth"][-1] == "done when a vote is recorded"
+    assert "R39" in node["breadth"]
+
+    # A new run carries the forward node until the seat replaces or clears it.
+    _, again = _run(tmp_path, ["start", *common, "--task", "Second pass"])
+    assert again["flag"]["next"] == node
+    code, cleared = _run(
+        tmp_path, ["stop", *common, "--run-id", again["flag"]["run_id"], "--knows", "Done", "--next", ""]
+    )
+    assert code == 0 and "next" not in cleared["flag"]
+    # Depth without a step is refused and leaves the record untouched.
+    before = (repo / ".hzm/seats/writer.json").read_bytes()
+    code, _ = _run(tmp_path, ["plant", *common, "--knows", "x", "--next-depth", "orphan"])
+    assert code == 1 and (repo / ".hzm/seats/writer.json").read_bytes() == before
+
+
+def test_pickup_expands_only_task_relevant_forward_nodes(tmp_path, monkeypatch):
+    _workspace(tmp_path)
+    common = ["--repo", "sample"]
+    for seat, step, depth, breadth in (
+        ("writer", "Independent read of R39 before staging", ["open the T1 draft"], ["R39", "tools/seat_flag.py"]),
+        ("builder", "Rebuild the lattice benchmark", ["run make bench"], ["R34·T3", "bench/lattice.py"]),
+    ):
+        _run(
+            tmp_path,
+            ["plant", "--seat", seat, *common, "--knows", "checkpoint", "--next", step,
+             "--next-depth", *depth, "--next-breadth", *breadth],
+        )
+    # Brief pickup with no task: stopped peers stay hidden.
+    _, brief = _run(tmp_path, ["pickup", "--seat", "reader", *common, "--brief"])
+    assert brief["other_seat_flags"] == {}
+
+    # A related task surfaces and expands the matching node only.
+    _, scoped = _run(
+        tmp_path, ["pickup", "--seat", "reader", *common, "--brief", "--task", "Audit seat_flag.py handoff for R39"]
+    )
+    peers = scoped["other_seat_flags"]
+    assert set(peers) == {"writer"}
+    assert peers["writer"]["next"]["depth"] == ["open the T1 draft"]
+    assert "seat_flag.py" in peers["writer"]["next_matches"]
+
+    # Coordinates match the node's breadth.
+    _, by_coord = _run(tmp_path, ["pickup", "--seat", "reader", *common, "--brief", "--coord", "R34"])
+    assert set(by_coord["other_seat_flags"]) == {"builder"}
+    assert by_coord["other_seat_flags"]["builder"]["next_matches"] == ["R34·T3"]
+
+    # Full pickup with an unrelated task keeps every peer but shows steps only.
+    _, full = _run(tmp_path, ["pickup", "--seat", "reader", *common, "--task", "Fix the homepage totals"])
+    for flag in full["other_seat_flags"].values():
+        assert set(flag["next"]) == {"step", "more"} and flag["next"]["more"] is True
+
+    # Full pickup without a task shows every node in full.
+    _, everything = _run(tmp_path, ["pickup", "--seat", "reader", *common])
+    assert everything["other_seat_flags"]["builder"]["next"]["breadth"] == ["R34·T3", "bench/lattice.py"]
+
+    # Text output prints the layers.
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        sf.main(["--root", str(tmp_path), "pickup", "--seat", "reader", *common, "--brief",
+                 "--task", "R39 staging"])
+    text = buf.getvalue()
+    assert "next: Independent read of R39 before staging  [matches task: r39" in text
+    assert "depth: open the T1 draft" in text
+
+
+def test_invalid_next_record_is_rejected(tmp_path):
+    repo = _workspace(tmp_path)
+    seats = repo / ".hzm" / "seats"
+    seats.mkdir(parents=True)
+    (seats / "odd.json").write_text(
+        json.dumps({"schema_version": sf.FLAG_SCHEMA, "seat": "odd", "repo_id": "sample",
+                    "next": {"step": "x", "depth": "not-a-list"}}),
+        encoding="utf-8",
+    )
+    code, _ = _run(tmp_path, ["pickup", "--seat", "reader", "--repo", "sample"])
+    assert code == 1
+
+
 def test_parallel_threads_of_one_seat_get_versioned_names(tmp_path, monkeypatch):
     repo = _workspace(tmp_path)
     monkeypatch.setenv("HZM_SEAT", "claude")
@@ -443,3 +539,68 @@ def test_parallel_threads_of_one_seat_get_versioned_names(tmp_path, monkeypatch)
     )
     assert code == 0 and closed1["flag"]["seat"] == "claude"
     assert "versioned_from" not in closed1
+
+
+def _clear_role_env(monkeypatch):
+    for name in ("HZM_MODE", "HZM_ROLE", "HZM_PARENT_RUN_ID", "HZM_SEAT", "HZM_ADAPTERS_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_mode_role_and_parent_run_are_recorded_and_grouped(tmp_path, monkeypatch):
+    _clear_role_env(monkeypatch)
+    _workspace(tmp_path)
+    base = ["--repo", "sample"]
+    code, lead = _run(tmp_path, ["start", *base, "--seat", "neon", "--task", "Run the R36 swarm",
+                                 "--mode", "beast", "--role", "lead"])
+    assert code == 0 and lead["flag"]["mode"] == "campaign_multi_agent"
+    assert lead["flag"]["role"] == "orchestrator"
+    run = lead["flag"]["run_id"]
+    # A called worker inherits its parent and role from the environment cross_invoke sets.
+    monkeypatch.setenv("HZM_PARENT_RUN_ID", run)
+    monkeypatch.setenv("HZM_ROLE", "worker")
+    code, child = _run(tmp_path, ["start", *base, "--seat", "claude", "--task", "Shard 1", "--mode", "gsd"])
+    assert code == 0 and child["flag"]["parent_run"] == run and child["flag"]["role"] == "worker"
+    monkeypatch.delenv("HZM_PARENT_RUN_ID")
+    monkeypatch.delenv("HZM_ROLE")
+    # Stop keeps the run's own mode and role.
+    code, stopped = _run(tmp_path, ["stop", *base, "--seat", "claude", "--run-id", child["flag"]["run_id"],
+                                    "--knows", "Shard 1 tested"])
+    assert code == 0 and stopped["flag"]["mode"] == "fast_solo" and stopped["flag"]["parent_run"] == run
+    _, pk = _run(tmp_path, ["pickup", *base, "--seat", "neon"])
+    assert pk["runs_under_you"] == ["claude"]
+    _, brief = _run(tmp_path, ["pickup", *base, "--seat", "mira", "--brief"])
+    assert brief["other_seat_flags"]["neon"]["role"] == "orchestrator"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        sf.main(["--root", str(tmp_path), "pickup", *base, "--seat", "mira"])
+    text = buf.getvalue()
+    assert "neon [active · Beast Mode/orchestrator]" in text
+    assert "↳ claude [stopped · GSD/worker]" in text
+    assert text.index("neon [active") < text.index("↳ claude")
+    for bad in (["--mode", "sloppy"], ["--role", "boss"], ["--parent-run", "x y"]):
+        assert _run(tmp_path, ["plant", *base, "--seat", "pip", "--knows", "x", *bad])[0] == 1
+
+
+def test_auditor_on_own_family_work_is_flagged(tmp_path, monkeypatch):
+    _clear_role_env(monkeypatch)
+    _workspace(tmp_path)
+    base = ["--repo", "sample"]
+    _run(tmp_path, ["plant", *base, "--seat", "claude", "--knows", "Wrote R34 section 6",
+                    "--role", "builder", "--coords", "R34·T3"])
+    code, aud = _run(tmp_path, ["start", *base, "--seat", "claude-og", "--task", "Audit R34",
+                                "--role", "auditor", "--coords", "R34.T3"])
+    assert code == 0 and "share model family anthropic" in aud["warnings"][0]
+    code, ok = _run(tmp_path, ["start", *base, "--seat", "neon", "--task", "Audit R34",
+                               "--role", "auditor", "--coords", "R34·T3"])
+    assert code == 0 and "warnings" not in ok
+    _, pk = _run(tmp_path, ["pickup", *base, "--seat", "colin"])
+    assert len(pk["role_warnings"]) == 1 and "claude-og" in pk["role_warnings"][0]
+    # The workspace adapter registry overrides the name-based family.
+    reg = tmp_path / "adapters.json"
+    reg.write_text(json.dumps({"schema_version": "harmonizer.adapter_registry.v1",
+                               "adapters": {"claude-og": {"model_family": "google"}}}), encoding="utf-8")
+    monkeypatch.setenv("HZM_ADAPTERS_FILE", str(reg))
+    assert sf.seat_family(tmp_path, "claude-og") == "google"
+    assert sf.independence_issue(tmp_path, "claude", "claude-2") == "claude-2 and claude are the same seat"
+    assert sf.independence_issue(tmp_path, "mira-pinky", "mira") == "mira and mira-pinky share model family openai"
+    assert sf.independence_issue(tmp_path, "claude", "neon") is None

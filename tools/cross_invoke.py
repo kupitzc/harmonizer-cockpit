@@ -214,6 +214,30 @@ def _find_binary(names: list[str], extra_paths: list[Path] | None = None) -> str
     return None
 
 
+CODEX_HELPER = "codex-code-mode-host.exe"
+
+
+def _windows_codex_bin(home: Path, local_app: Path | None) -> tuple[str | None, bool]:
+    """Pick a Codex Desktop CLI whose tool helpers sit beside it.
+
+    The Desktop app keeps complete installs under LOCALAPPDATA/OpenAI/Codex/bin/<build>/
+    and a bare copy in ~/.codex/.sandbox-bin/. Without codex-code-mode-host.exe next to
+    codex.exe every tool call fails closed, so the worker cannot read a single file.
+    Returns the binary and whether its helper is present.
+    """
+    builds: list[Path] = []
+    if local_app:
+        root = local_app / "OpenAI" / "Codex" / "bin"
+        if root.is_dir():
+            builds = sorted(root.glob("*/codex.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
+    candidates = [*builds, home / ".codex" / ".sandbox-bin" / "codex.exe"]
+    present = [c for c in candidates if c.is_file()]
+    for cand in present:
+        if (cand.parent / CODEX_HELPER).is_file():
+            return str(cand), True
+    return (str(present[0]), False) if present else (None, False)
+
+
 def _probe_wsl_binary(binary_name: str = "codex") -> str | None:
     if platform.system().lower() != "windows":
         return None
@@ -250,7 +274,7 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
     agy_bin = _find_binary(["agy", "agy.exe"], agy_extras)
     gemini_bin = _find_binary(["gemini", "gemini.exe"])
     codex_path_bin = _find_binary(["codex", "codex.exe"])
-    codex_sandbox_bin = _find_binary([], [home / ".codex" / ".sandbox-bin" / "codex.exe"])
+    codex_sandbox_bin, codex_helper_ok = _windows_codex_bin(home, local_app)
     wsl_codex_bin = _probe_wsl_binary("codex")
     ollama_extras = [local_app / "Programs" / "Ollama" / "ollama.exe"] if local_app else []
     ollama_bin = _find_binary(["ollama", "ollama.exe"], ollama_extras)
@@ -353,7 +377,9 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
                 model_family="openai",
                 hosting="cloud",
                 supports_write=True,
-                notes="Native Windows Codex Desktop CLI" + ("; WSL codex also available via mira-wsl" if wsl_codex_bin else ""),
+                notes="Native Windows Codex Desktop CLI"
+                + ("" if codex_helper_ok else f"; WARNING: {CODEX_HELPER} missing beside codex.exe, tool calls will fail")
+                + ("; WSL codex also available via mira-wsl" if wsl_codex_bin else ""),
             ),
             available=True,
             version_cmd=[codex_sandbox_bin, "--version"],
@@ -1200,6 +1226,7 @@ def invoke_seat(
                 "HZM_ALLOWED_NESTED": str(max_nested),
                 "HZM_PARENT_RUN_ID": run_id,
                 "HZM_AUTHORIZED_BY": auth_label,
+                "HZM_ROLE": role,
             }
         )
         if swarm_id:
@@ -1208,7 +1235,8 @@ def invoke_seat(
             # WSL does not inherit arbitrary Windows environment variables. Translate the
             # cockpit path, and carry seat, project and nesting context into Linux.
             exports = ["HZM_ROOT/p", "HZM_PROJECT", "HZM_SEAT", "HZM_CALL_MODE", "HZM_CALL_DEPTH", "HZM_MAX_DEPTH",
-                       "HZM_ALLOWED_NESTED", "HZM_PARENT_RUN_ID", "HZM_AUTHORIZED_BY", "HZM_SWARM_ID"]
+                       "HZM_ALLOWED_NESTED", "HZM_PARENT_RUN_ID", "HZM_AUTHORIZED_BY", "HZM_SWARM_ID",
+                       "HZM_ROLE"]
             names = {item.split("/")[0] for item in exports}
             previous = [item for item in child_env.get("WSLENV", "").split(":")
                         if item and item.split("/")[0] not in names]
