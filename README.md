@@ -6,11 +6,13 @@ Coordinate Claude, Codex/ChatGPT, Antigravity/Gemini, local Ollama, and free-tie
 
 ```sh
 # 1. Guided setup: sets HZM_ROOT outside Git, private/public/local-only boundaries,
-#    out-of-repo auth vault, human campaign drop-box, and probes your installed AI CLIs
+#    out-of-repo auth vault, human campaign drop-box, and probes your installed AI CLIs.
+#    Interactive prompt lets you pick [1] Manual copy-paste OR [2] Open the floodgates
+#    (or pass --floodgates directly to auto-install global hzm-* commands + launch HUD).
 python -B tools/cockpit_init.py
 
-# 2. Launch the Live RGB Alloc, CPU/GPU & Campaign HUD (http://127.0.0.1:8787/)
-python -B tools/cockpit_hud.py --detach
+# 2. Launch (or reopen) the silent Live RGB Alloc, CPU/GPU & Campaign HUD (http://127.0.0.1:8787/)
+python -B tools/cockpit_hud.py --detach   # or just `hzm-hud` after --floodgates
 
 # 3. (Optional) Arm free-tier worker models (Groq, Cerebras, OpenRouter, Ollama, etc.)
 python -B tools/free_swarm.py add-key --vendor groq
