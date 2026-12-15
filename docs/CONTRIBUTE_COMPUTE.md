@@ -1,6 +1,6 @@
 # Contributing Cloud or GPU Compute to Human AI Cockpit
 
-You can contribute spare GPU hardware, cloud inference endpoints, or budget-capped API credits directly into a Human AI Cockpit (`hzm-cockpit`) workspace with **zero vendor lock-in, full donor revocability, and strict public-only privacy isolation**.
+You can contribute spare GPU hardware, cloud inference endpoints, or budget-capped API credits directly into a Human AI Cockpit (`hzm-cockpit`) workspace with an opt-in route for intentionally public or synthetic workloads.
 
 ---
 
@@ -21,11 +21,7 @@ Any OpenAI-compatible inference server (`vLLM`, `Ollama`, `llama.cpp`, `SGLang`,
    ```sh
    curl -H "Authorization: Bearer YOUR_DONOR_TOKEN" https://your-node.example.org/v1/models
    ```
-3. **Send the connection handoff privately** to the cockpit operator (for Colin Kupitz's open-science workspace: **kupitzc@gmail.com**, subject `Compute Node Contribution for hzm-cockpit`):
-   - HTTPS base URL (`https://your-node.example.org/v1`)
-   - Default model ID (e.g., `Qwen/Qwen2.5-Coder-32B-Instruct`)
-   - Scoped bearer token (you can rotate, rate-limit, or revoke it anytime)
-   - Optional label & preferred usage hours / rate cap
+3. **Email only non-secret offer details** to **kupitzc@gmail.com** (subject: `Compute Node Contribution for hzm-cockpit`): the endpoint type, model, available capacity, usage window, and limits. Do not send API keys, bearer tokens, passwords, or URLs containing credentials by email or chat. If the offer is accepted, agree separately on a secure, revocable way to grant access.
 
 ### How the cockpit operator links your node (1 command)
 ```sh
@@ -39,13 +35,13 @@ python -B tools/free_swarm.py add-node \
 python -B tools/free_swarm.py probe --live
 ```
 
-Once linked, your node automatically participates in `free_swarm.py run` and `fanout`, respects HTTP `429` / `Retry-After` / `x-ratelimit-*` backoff headers, and appears live inside the **Beast Mode** drawer of `cockpit_hud.py` (remove anytime via `free_swarm.py remove-node --id donor-gpu`).
+Registration does not turn on automatic routing. Donor nodes are excluded from default automatic routing; the operator must opt in (for example, with `--include-donor-nodes`). Donor nodes are excluded in `local_only` mode. You can revoke access at the endpoint; the operator can remove the registration with `free_swarm.py remove-node --id donor-gpu`.
 
 ---
 
-## Option 2 — Sponsor a Budget-Capped API Key
+## Option 2 — Sponsor Cloud Compute
 
-If you prefer not to host hardware, you can create a **hard-capped, revocable API key** on any OpenAI-compatible provider (OpenRouter, Groq, Cerebras, Fireworks, Together, NVIDIA NIM, Anthropic, or OpenAI), set your exact spend cap (e.g. $20-$500), and share it privately with **kupitzc@gmail.com**. The operator stores it exclusively inside the locked out-of-repo vault (`~/.config/hzm-auth/free_compute.json`, outside every Git repository).
+If you prefer not to host hardware, email your provider, approximate capacity or budget, and any limits. Use provider-supported credits, sponsorship, or delegated project access where available. Do not share personal provider keys. Confirm the provider’s spending controls before enabling any use.
 
 ---
 
@@ -56,8 +52,8 @@ Direct monetary support with zero paywalls, subscriptions, or strings attached:
 
 ---
 
-## Security & Privacy Guarantees for Donors and Operators
+## Security & Privacy Practices
 
 - **TLS enforced by default:** `add-node` rejects unencrypted `http://` URLs on non-LAN hosts, refuses embedded credentials in URLs, and blocks HTTP `3xx` redirects so bearer tokens can never be forwarded to a third party.
-- **Public-only data boundary:** Every contributed node is strictly classified `local_only_safe=False` (`community_public_only`). Under `--privacy local_only`, prompts never leave local loopback hardware; under `--privacy public_safe`, `free_swarm.py` scans prompts fail-closed for secret tokens, private keys, and local-private paths before dispatch.
-- **Zero lock-in:** Donors keep 100% control over rate limits, spending caps, uptime windows, and instant token revocation.
+- **Public or synthetic inputs only:** Check the complete outbound workload, including attached context, before enabling a donor node. Secret scanning is a backstop, not a privacy boundary. Do not send private project data to donor nodes.
+- **Donor controls:** Set rate limits and usage windows on your endpoint or with your provider. Confirm what is enforced, and keep a way to revoke access.
