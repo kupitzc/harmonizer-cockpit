@@ -9,6 +9,7 @@ python -B -m pytest -q tools tests
 
 | Task | Entry point |
 | --- | --- |
+| Scale up a new seat with exact terms | [Harmonizer Lexicon](https://github.com/kupitzc/harmonizer-lexicon) (`python -B tools/lexicon.py brief`) |
 | Try a handoff | [First run](FIRST_RUN.md) or [offline browser example](flagship/handoff/Human-AI-Cockpit.html) |
 | Set up a workspace or a personal notebook | [Workspace](WORKSPACE.md) · [Onboarding](ONBOARDING.md) |
 | Plan work and coordinate seats | [Campaigns](docs/CAMPAIGNS.md) · [Seat calls](docs/PROJECT_CALLS.md) · [Swarm protocol](docs/SWARM_PROTOCOL.md) |

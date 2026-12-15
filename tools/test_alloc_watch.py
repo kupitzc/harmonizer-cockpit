@@ -176,3 +176,4 @@ def test_atomic_reservation_refresh_preservation_and_uncapped_24h_receipts(tmp_p
     assert st_205["platforms"]["openai"]["runs_last_24h"] == 205
     assert st_205["platforms"]["openai"]["cost_usd_24h"] == 205.0
     assert st_205["platforms"]["google"]["cost_usd_24h"] is None  # missing cost distinct from 0.0
+
